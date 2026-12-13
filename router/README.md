@@ -23,12 +23,13 @@ Router 的目标是让 DeepSeek 和其他 Chat 协议模型在 Codex 中尽可�
 
 以下能力不能仅靠协议转换完整复刻：
 
-- Codex MultiAgent V2 会把子代理任务放进 `agent_message.encrypted_content`。真实 DeepSeek 抓包中该字段就是任务明文，因此 Router 默认把 `agent_message` 转成普通 user 消息，并把 `encrypted_content` 解包为 `input_text`；新版 Codex 也可能直接以 `message + author/recipient` 形式出现，Router 会一并移除这些路由字段，并统一移除 `prompt_cache_key`，避免部分第三方 Responses 上游返回 502/403。只有遇到确实无法解包的 OpenAI 私有密文时才替换为占位说明。非原生 OpenAI Responses 上游应保持 `openai_sanitize` 为缺省 `true`。
+- Codex MultiAgent V2 会把子代理任务放进 `agent_message.encrypted_content`。真实 DeepSeek 抓包中该字段就是任务明文，因此 Router 把 `agent_message` 转成普通 user 消息，并把 `encrypted_content` 解包为 `input_text`；新版 Codex 也可能直接以 `message + author/recipient` 形式出现，Router 会一并移除这些路由字段。只有遇到确实无法解包的 OpenAI 私有密文时才替换为占位说明。这段清洗现在按上游身份自动生效：原生 OpenAI 原样透传，其余 Responses 上游一律清洗（原来的 `openai_sanitize` 开关已移除）。
 - `web_search` 等由 OpenAI 服务端执行的托管工具，需要额外接入真实的搜索或工具后端。Router 只会向上游说明能力限制，不会伪造成功结果。
 - 某些 Chat 上游不接受强制 `tool_choice`，或会返回非标准工具调用字段。这类差异需要由具体供应商适配。
 - 图片会映射为 Chat `image_url`。Router 支持按模型配置三种处理模式：`send-as-is` 原样发送、`strip` 替换为文本占位、`vlm` 先交给视觉辅助供应商生成描述再注入请求。仅接受文本的模型应使用 `strip` 或 `vlm`。
-- MiniMax M3 的 Responses 子集只接受 `message` / `function_call` / `function_call_output` / `reasoning` 和标准 `function` 工具。使用 MiniMax 时应在供应商配置 `"responses_compat": "minimax"`，Router 会把 Codex 历史里的 `tool_search_call`、`tool_search_output`、`custom_tool_call`、`custom_tool_call_output`、`agent_message` 降级为标准 Responses；M3 仍默认发送图片，只有收到 `1026 image is sensitive` 内容安全错误时才单次替换问题图片后重试。
-- 部分第三方 Responses 上游需要 Codex 的 `prompt_cache_key` 才能复用 prompt 缓存。若该上游本身支持，可在供应商配置 `"forward_prompt_cache_key": true`，Router 不再剥离这个字段；默认仍保持剥离，避免影响不支持的网关。
+- MiniMax M3 的 Responses 子集只接受 `message` / `function_call` / `function_call_output` / `reasoning` 和标准 `function` 工具。Router 按上游域名自动识别 MiniMax（`api.minimaxi.com` / `api.minimax.io`），把 Codex 历史里的 `tool_search_call`、`tool_search_output`、`custom_tool_call`、`custom_tool_call_output`、`agent_message` 降级为标准 Responses；M3 仍默认发送图片，只有收到 `1026 image is sensitive` 内容安全错误时才单次替换问题图片后重试。原来的 `responses_compat` 字段已移除（老配置里残留的值仍然生效）。
+- `prompt_cache_key` 一律原样透传给上游，不再有 `forward_prompt_cache_key` 开关；只有上游明确报「不支持该参数」时，Router 才剥掉它并重发一次，避免一次 400 毁掉整轮会话。
+- OpenCode（`opencode.ai`）要求 `x-opencode-session`，否则直接回 `400 MissingSessionID`。Router 会按顺序取：客户端自带的会话头（`session-id` / `session_id` / `thread-id` / `x-session-affinity` / `x-opencode-session`）→ `prompt_cache_key` → 对话开头第一条真实用户消息的指纹。像 DSH 这种既不传会话头也不传缓存键的客户端，因此也能稳定落在同一个上游会话上。
 - Responses 的内嵌文件和音频没有通用的 Chat 等价格式，目前不能保证保真转换。Codex 读取本地文件时应优先使用客户端文件工具。
 - Chat 流没有原生 `phase`。Router 需要等到文本结束或出现工具调用后，才能可靠区分 commentary 与 final answer，因此首段文本的显示时机无法做到与原生 Responses 完全一致。
 - 上游在流式响应开始后中断时，Router 不能透明重试整次生成，否则可能产生重复文本或重复工具调用。
@@ -127,9 +128,7 @@ Copy-Item config.example.json config.json
 - `open_browser`：是否使用浏览器模式。
 - `suppliers`：供应商列表，包含名称、接口地址、API Key、上游协议和可选模型列表。
 - `wire_api`：上游协议，可选 `responses` 或 `chat`。
-- `openai_sanitize`：是否在转发到非原生 OpenAI Responses 上游前清理 Codex 的 `agent_message` / `encrypted_content`；缺省为 `true`，仅对 Responses 上游生效。
-- `responses_compat`：Responses 上游的专用兼容模式，可选 `""` 或 `minimax`；仅 MiniMax M3 供应商设置为 `minimax`。
-- `forward_prompt_cache_key`：是否透传 `prompt_cache_key`；仅上游明确支持时开启，默认 `false`。
+- `prompt_cache_key`：客户端带了这个字段就原样透传给上游，没有开关；上游明确报「不支持该参数」时 Router 会剥掉后重发一次。已移除的客户端专用字段：`openai_sanitize`（清洗改为按上游身份自动判断）、`responses_compat`（改为按域名识别 MiniMax）、`forward_prompt_cache_key`（改为始终透传）——老配置里残留的值会被忽略。
 - `image_handling`：供应商内按模型名配置图片处理模式，取值为 `send-as-is`、`strip` 或 `vlm`；缺省为 `send-as-is`。
 - `vlm_supplier`：`vlm` 模式使用的视觉辅助供应商名称，复用其 `base_url` 和 `api_key`。
 - `vlm_model`：视觉辅助供应商使用的视觉模型名，例如 `gpt-5.6-luna`。

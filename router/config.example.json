@@ -7,9 +7,6 @@
       "base_url": "https://api.example.com/v1",
       "api_key": "replace-me",
       "wire_api": "responses",
-      "openai_sanitize": true,
-      "responses_compat": "",
-      "forward_prompt_cache_key": false,
       "models": [],
       "price_input_per_1m": 0,
       "price_output_per_1m": 0

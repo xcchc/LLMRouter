@@ -216,6 +216,35 @@ class MissingTerminalResponsesClient:
         pass
 
 
+class DeadToolCallResponsesStream(httpx.AsyncByteStream):
+    """上游只开出工具调用就断流：没有参数，也没有 response.completed。"""
+
+    async def __aiter__(self):
+        yield (
+            b'data: {"type":"response.output_item.added","item":{"id":"fc_1",'
+            b'"type":"function_call","call_id":"call_1","name":"pwsh"}}\n\n'
+        )
+
+
+class DeadToolCallResponsesClient:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def build_request(self, method, url, **kwargs):
+        return httpx.Request(method, url, **kwargs)
+
+    async def send(self, request, stream=False):
+        return httpx.Response(
+            200,
+            request=request,
+            headers={"content-type": "text/event-stream"},
+            stream=DeadToolCallResponsesStream(),
+        )
+
+    async def aclose(self):
+        pass
+
+
 class DelayedChatStream(httpx.AsyncByteStream):
     async def __aiter__(self):
         yield b'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
@@ -398,6 +427,53 @@ class RouterStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'"type": "response.failed"', body)
         self.assertEqual(records[0]["status"], "failed")
         self.assertIn("response.completed", records[0]["error"])
+
+    async def test_chat_client_gets_an_error_instead_of_an_empty_tool_call(self):
+        records = []
+
+        async def find_supplier(_cfg, _model):
+            return {
+                "name": "mirageai",
+                "base_url": "https://vip.hsnb.fun",
+                "api_key": "test-key",
+                "wire_api": "responses",
+            }
+
+        request = FakeRequest({
+            "model": "gpt-6.3-astra",
+            "messages": [{"role": "user", "content": "写个页面"}],
+            "stream": True,
+        })
+        with (
+            patch.object(router, "load_config", return_value={}),
+            patch.object(router, "find_supplier", new=find_supplier),
+            patch.object(router.httpx, "AsyncClient", DeadToolCallResponsesClient),
+            patch.object(router.stats, "record", side_effect=records.append),
+        ):
+            response = await router.relay(request, "chat")
+            body = b"".join([chunk async for chunk in response.body_iterator])
+
+        # 空参数的 tool_calls 只能变成一次注定失败的工具执行，改成明确的错误帧。
+        self.assertIn(b'"upstream_stream_error"', body)
+        self.assertNotIn(b'"finish_reason": "tool_calls"', body)
+        self.assertEqual(records[0]["status"], "error")
+
+    async def test_missing_prompt_cache_key_is_derived_for_the_upstream(self):
+        sent = await self._relay_and_get_sent_chat_body(
+            {
+                "name": "xkiro",
+                "base_url": "https://api.xkiro.com/v1",
+                "api_key": "test-key",
+                "wire_api": "chat",
+            },
+            {
+                "model": "z-ai/glm-5.3-flash",
+                "messages": [{"role": "user", "content": "写个页面"}],
+                "stream": True,
+            },
+        )
+
+        self.assertTrue(sent["prompt_cache_key"].startswith("lr-session-"))
 
     async def test_stream_emits_sse_heartbeats_during_upstream_silence(self):
         records = []
@@ -817,6 +893,34 @@ class RouterStreamTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RouterRequestConversionTests(unittest.TestCase):
+    def test_prompt_cache_key_is_stable_per_conversation_and_never_overrides_the_client(self):
+        supplier = {"name": "mirageai"}
+        body = {"messages": [{"role": "user", "content": "写个页面"}]}
+        router._apply_prompt_cache_key(body, FakeRequest({}), supplier)
+        key = body["prompt_cache_key"]
+
+        # 同一段会话往后长几轮，键必须不变，否则缓存每轮全灭。
+        follow_up = {"messages": body["messages"] + [{"role": "user", "content": "继续"}]}
+        router._apply_prompt_cache_key(follow_up, FakeRequest({}), supplier)
+        self.assertEqual(follow_up["prompt_cache_key"], key)
+
+        other = {"messages": [{"role": "user", "content": "另一件事"}]}
+        router._apply_prompt_cache_key(other, FakeRequest({}), supplier)
+        self.assertNotEqual(other["prompt_cache_key"], key)
+
+        client_value = {
+            "messages": [{"role": "user", "content": "写个页面"}],
+            "prompt_cache_key": "client-key",
+        }
+        router._apply_prompt_cache_key(client_value, FakeRequest({}), supplier)
+        self.assertEqual(client_value["prompt_cache_key"], "client-key")
+
+        # 明确拒收过这个字段的供应商，别再补，省掉每轮一次的 400 重发。
+        with patch.object(router, "_CACHE_KEY_REJECTED", {"mirageai"}):
+            skipped = {"messages": [{"role": "user", "content": "写个页面"}]}
+            router._apply_prompt_cache_key(skipped, FakeRequest({}), supplier)
+        self.assertNotIn("prompt_cache_key", skipped)
+
     def test_xkiro_identification_is_limited_to_name_or_exact_host(self):
         self.assertTrue(router._is_xkiro_supplier({"name": "xkiro"}))
         self.assertTrue(router._is_xkiro_supplier({"base_url": "https://api.xkiro.com/v1"}))
@@ -1641,7 +1745,8 @@ class RouterRequestConversionTests(unittest.TestCase):
             [{"type": "input_text", "text": router._OPENAI_ENCRYPTED_PLACEHOLDER}],
         )
 
-    def test_openai_sanitize_default_and_override(self):
+    def test_openai_sanitize_follows_the_upstream_host_only(self):
+        """清洗只看上游身份：原生 OpenAI 透传，其余一律清洗，配置开关已取消。"""
         self.assertTrue(router._should_sanitize_openai_fields({
             "wire_api": "responses",
             "base_url": "https://provider.example/v1",
@@ -1650,14 +1755,15 @@ class RouterRequestConversionTests(unittest.TestCase):
             "wire_api": "responses",
             "base_url": "https://api.openai.com/v1",
         }))
-        self.assertFalse(router._should_sanitize_openai_fields({
+        # 老配置里残留的开关不再影响行为
+        self.assertTrue(router._should_sanitize_openai_fields({
             "wire_api": "responses",
             "base_url": "https://provider.example/v1",
             "openai_sanitize": False,
         }))
-        self.assertTrue(router._should_sanitize_openai_fields({
+        self.assertFalse(router._should_sanitize_openai_fields({
             "wire_api": "responses",
-            "base_url": "https://api.openai.com/v1",
+            "base_url": "https://chatgpt.com/backend-api",
             "openai_sanitize": True,
         }))
 

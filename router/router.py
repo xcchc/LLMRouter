@@ -559,12 +559,14 @@ def _is_openai_native_supplier(supplier: dict) -> bool:
 
 
 def _should_sanitize_openai_fields(supplier: dict) -> bool:
-    configured = supplier.get("openai_sanitize")
-    if isinstance(configured, bool):
-        return configured
-    if configured is not None:
-        return bool(configured)
-    return str(supplier.get("wire_api", "responses")).lower() == "responses" and not _is_openai_native_supplier(supplier)
+    """非 OpenAI 原生上游一律清洗 Codex/OpenAI 专有字段。
+
+    以前这里挂着一个 ``openai_sanitize`` 开关（控制台里的「Codex 加密字段」），
+    可第三方 Responses 上游根本解不开 ``encrypted_content``，把开关关掉只会换来
+    上游 400。所以改成按上游身份自动判断：原生 OpenAI 原样透传，其余全部清洗，
+    供应商配置里不再保留这个字段。
+    """
+    return not _is_openai_native_supplier(supplier)
 
 
 _HOSTED_TOOL_TYPES = {"web_search", "web_search_preview", "web_search_preview_2025_03_11", "file_search", "computer_use_preview", "code_interpreter"}
@@ -577,8 +579,7 @@ def _strip_hosted_tools_in_place(body: dict) -> None:
 
     Third-party Responses backends reject ``web_search`` and similar hosted
     tools with "cannot satisfy this hosted … request", so they must never
-    reach the upstream — even when ``openai_sanitize`` is turned off by the
-    user for other fields.
+    reach a non-OpenAI upstream.
     """
     tools = body.get("tools")
     if isinstance(tools, list) and tools:
@@ -678,18 +679,16 @@ def _sanitize_responses_for_non_openai(body: dict) -> dict:
 
 
 def _strip_prompt_cache_key(body: dict) -> dict:
-    """Drop prompt_cache_key before forwarding so third-party gateways do not reject Codex requests."""
+    """兜底用：上游明确报「不支持 prompt_cache_key」时才把它去掉。
+
+    正常路径一律透传（缓存命中靠这个字段），只有网关真拒收时才降级，
+    免得一次 400 让整段会话作废。
+    """
     if not isinstance(body, dict) or "prompt_cache_key" not in body:
         return body
     sanitized = copy.deepcopy(body)
     sanitized.pop("prompt_cache_key", None)
     return sanitized
-
-
-def _should_forward_prompt_cache_key(supplier: dict) -> bool:
-    if not isinstance(supplier, dict):
-        return False
-    return supplier.get("forward_prompt_cache_key") is True
 
 
 def _ensure_chat_stream_usage(body: dict) -> dict:
@@ -2649,6 +2648,23 @@ class ResponsesToChat:
             }
         }
 
+    def _dead_empty_tool_call(self) -> bool:
+        """上游刚开出工具调用就断流：一个参数字节都没给，也没有终止事件。
+
+        这种残片转发下去会变成一个参数为空的工具调用：客户端照着执行、参数校验
+        必然失败，模型再原样重发，会话就空转（实测一次跑了二十几步）。
+        """
+        # shortcut: 上游只要还给了正文/思考就不拦，宁可放行也不误杀真·零参工具
+        # 调用；真遇到「有正文 + 空工具调用」的断流再收紧。
+        if self.terminal_seen or self._text_all or self._reasoning_all:
+            return False
+        return bool(self.tool_records) and all(
+            not rec.get("arguments_sent")
+            and not "".join(rec.get("argument_parts") or [])
+            and not rec.get("final_arguments")
+            for rec in self.tool_records
+        )
+
     def finish_events(self) -> list:
         """流结束时的收尾事件。
 
@@ -2663,6 +2679,12 @@ class ResponsesToChat:
             self.status = "failed"
             return [self._error_chunk(
                 "上游在工具调用参数写完前中断了流（没有 response.completed），"
+                "本次工具调用已丢弃，请直接重试。"
+            )]
+        if self._dead_empty_tool_call():
+            self.status = "failed"
+            return [self._error_chunk(
+                "上游只发出了工具调用的开头，没给参数也没有 response.completed；"
                 "本次工具调用已丢弃，请直接重试。"
             )]
         if self.reasoning_echo and not self._text_all:
@@ -2762,39 +2784,150 @@ def _is_opencode_supplier(supplier: dict) -> bool:
     return host == "opencode.ai" or host.endswith(".opencode.ai")
 
 
-def _opencode_session_id(request: Request, body: dict | None) -> str | None:
-    """Find a stable per-conversation ID to use as ``x-opencode-session``.
+_SESSION_HEADER_KEYS = (
+    "x-opencode-session",
+    "session-id",
+    "session_id",
+    "thread-id",
+    "thread_id",
+    "x-session-affinity",
+)
+_SESSION_BODY_KEYS = ("prompt_cache_key", "session_id", "session-id", "conversation_id")
+_SESSION_METADATA_KEYS = ("session_id", "session-id", "thread_id", "thread-id", "conversation_id")
 
-    Codex sends its native ``session-id`` and ``thread-id`` headers.  Some
-    auxiliary requests rely on body metadata instead.  Prefer an already
-    canonical OpenCode session header, then native IDs, then stable Responses
-    metadata so related turns stay on the same upstream route.
+
+def _plain_text(value) -> str:
+    """把 content / content parts 拍平成纯文本，供会话指纹使用。"""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return " ".join(part for part in (_plain_text(item) for item in value) if part).strip()
+    if isinstance(value, dict):
+        for key in ("text", "content", "input_text", "output_text"):
+            if key in value:
+                text = _plain_text(value.get(key))
+                if text:
+                    return text
+    return ""
+
+
+_INJECTED_CONTEXT_PREFIXES = (
+    "<system-reminder>",
+    "<available_skills>",
+    "Time sampled while preparing",
+    "Current working directory:",
+)
+
+
+def _is_injected_context(text: str) -> bool:
+    """客户端每轮都会塞进来的运行上下文（时间、目录、技能清单），不能当会话指纹。"""
+    return text.lstrip()[:80].startswith(_INJECTED_CONTEXT_PREFIXES)
+
+
+def _conversation_opening(body: dict) -> str:
+    """取对话里第一条「真正的」用户消息：它在整段会话里稳定不变。
+
+    跳过 DSH 这类客户端自动注入的 system-reminder / 时间上下文 / 技能清单——
+    那些每轮都会变，拿它们做指纹等于每轮换一个会话。
     """
-    candidate_keys = (
-        "x-opencode-session",
-        "session-id",
-        "thread-id",
-        "x-client-request-id",
-    )
-    for key in candidate_keys:
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict) and str(message.get("role") or "") == "user":
+                text = _plain_text(message.get("content"))
+                if text and not _is_injected_context(text):
+                    return text
+    items = body.get("input")
+    if isinstance(items, str):
+        return "" if _is_injected_context(items) else items.strip()
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or ("user" if item.get("type") == "message" else ""))
+            if role == "user":
+                text = _plain_text(item.get("content"))
+                if text and not _is_injected_context(text):
+                    return text
+    return ""
+
+
+def _derived_session_id(body: dict) -> str | None:
+    """客户端一个会话标识都没给时，用对话开头派生一个稳定 id。
+
+    有的客户端（例如 DSH 的 openai-completions 通道）既不传 session 头，也不传
+    prompt_cache_key，而 OpenCode 缺了 ``x-opencode-session`` 直接回 400
+    MissingSessionID。按对话第一条用户消息取指纹：整段会话每轮都一样，换个
+    会话就不同，正好拿去当上游路由键。
+    """
+    if not isinstance(body, dict):
+        return None
+    seed = _conversation_opening(body) or str(body.get("model") or "")
+    if not seed:
+        return None
+    digest = hashlib.sha1(seed.encode("utf-8", "replace")).hexdigest()
+    return f"lr-session-{digest[:32]}"
+
+
+def _client_session_identity(request: Request, body: dict | None) -> str | None:
+    """客户端自带的会话标识；一个都没给就返回 None。"""
+    for key in _SESSION_HEADER_KEYS:
         value = request.headers.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
 
-    if not isinstance(body, dict):
-        return None
+    if isinstance(body, dict):
+        for key in _SESSION_BODY_KEYS:
+            value = body.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        for holder in ("client_metadata", "metadata"):
+            metadata = body.get(holder)
+            if isinstance(metadata, dict):
+                for key in _SESSION_METADATA_KEYS:
+                    value = metadata.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+    return None
 
-    value = body.get("prompt_cache_key")
+
+def _opencode_session_id(request: Request, body: dict | None) -> str | None:
+    """给 OpenCode 找一个稳定的会话 ID。
+
+    优先级：客户端自带的会话标识（Codex 的 ``session-id`` / ``thread-id``、
+    OpenRouter 系的 ``x-session-affinity``）→ ``prompt_cache_key`` → 对话开头
+    指纹。``x-client-request-id`` 是「每次请求」的 id，只排在派生之前兜底，
+    否则每一轮都会被当成新会话，上游缓存和粘性路由全部失效。
+    """
+    value = _client_session_identity(request, body)
+    if value:
+        return value
+
+    value = request.headers.get("x-client-request-id")
     if isinstance(value, str) and value.strip():
         return value.strip()
 
-    metadata = body.get("client_metadata")
-    if isinstance(metadata, dict):
-        for key in ("session-id", "session_id", "thread-id", "thread_id"):
-            value = metadata.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-    return None
+    return _derived_session_id(body)
+
+
+_CACHE_KEY_REJECTED: set[str] = set()  # 供应商名 → 已明确拒收 prompt_cache_key
+
+
+def _apply_prompt_cache_key(body: dict, request: Request, supplier: dict) -> None:
+    """客户端没给 prompt_cache_key 时补一个「整段会话不变」的键。
+
+    DSH 的 openai-completions 通道不传这个字段，上游前缀缓存就永远命中不了
+    （实测 mirageai 32 次请求只有 1 次 cached）。用会话身份补，没有就按对话开头
+    派生。刻意不用 ``x-client-request-id``：那是每请求一个的 id，当缓存键等于
+    每轮换一个会话，缓存反而全灭。
+    """
+    if not isinstance(body, dict) or body.get("prompt_cache_key"):
+        return
+    if str(supplier.get("name") or "") in _CACHE_KEY_REJECTED:
+        return
+    key = _client_session_identity(request, body) or _derived_session_id(body)
+    if key:
+        body["prompt_cache_key"] = key
 
 
 def _apply_opencode_session_header(
@@ -2803,7 +2936,7 @@ def _apply_opencode_session_header(
     request: Request,
     body: dict | None = None,
 ) -> None:
-    """Map a stable Codex conversation ID to OpenCode's required header."""
+    """给 OpenCode 系上游补上它强制的会话头（客户端没给就按对话派生）。"""
     if not _is_opencode_supplier(supplier):
         return
     session_id = _opencode_session_id(request, body)
@@ -2821,7 +2954,9 @@ def _is_unsupported_parameter_error(error_text: str, parameter: str) -> bool:
         "does not support",
         "doesn't support",
         "unknown parameter",
+        "unknown field",
         "unrecognized parameter",
+        "unrecognized field",
         "unexpected parameter",
         "not a valid parameter",
         "does not accept",
@@ -2953,7 +3088,7 @@ def _next_chat_compat_fallback(
         next_body["max_tokens"] = value
         return next_body, "max_completion_tokens"
 
-    for parameter in ("parallel_tool_calls", "reasoning_effort"):
+    for parameter in ("parallel_tool_calls", "reasoning_effort", "prompt_cache_key"):
         if (
             parameter not in applied
             and parameter in body
@@ -3439,18 +3574,48 @@ def _stream_event_has_content(obj: dict, wire: str) -> bool:
     return False
 
 
+_EVENT_ERROR_KEYS = ("message", "msg", "detail", "code", "type")
+
+
+def _first_text_value(source, keys=_EVENT_ERROR_KEYS) -> str:
+    """从字典里按优先级取第一条非空文本；没有就返回空串。"""
+    if not isinstance(source, dict):
+        return ""
+    for key in keys:
+        value = source.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
 def _event_error_text(obj: dict) -> str:
+    """取出错误帧里给人看的文案。
+
+    上游的错误帧有三种常见形态，都要取到 message，否则客户端只能看到一句
+    泛泛的「上游返回了错误事件」，排障时无从下手：
+
+    - ``{"error": {...}}``：OpenAI 原生与多数中转层；
+    - ``{"type": "response.failed", "response": {"error": {…}}}``：Responses 终止帧；
+    - ``{"type": "error", "code": ..., "message": ...}``：new-api / one-api
+      系的网关（实测 pixel 中转的 Responses 通道就是这个形状），错误字段
+      平铺在顶层，没有 ``error`` 包装。
+    """
     error = obj.get("error")
     if isinstance(error, str) and error.strip():
         return error.strip()
     if isinstance(error, dict):
-        for key in ("message", "msg", "detail", "code", "type"):
-            value = error.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
+        text = _first_text_value(error)
+        if text:
+            return text
     response = obj.get("response")
     if isinstance(response, dict):
-        return _event_error_text(response)
+        text = _event_error_text(response)
+        if text:
+            return text
+    # 平铺式错误帧：只认 type/object 明确表示错误的两类，且不拿 type 当文案
+    # （它就是判定条件，本身没有信息量），避免把正常事件误判成错误。
+    if obj.get("type") == "error" or obj.get("object") == "error":
+        return _first_text_value(obj, ("message", "msg", "detail", "code"))
     return ""
 
 
@@ -3613,11 +3778,9 @@ async def relay(request: Request, incoming_wire: str):
         if is_minimax_responses:
             out_body = _sanitize_responses_for_minimax(out_body)
         elif incoming_wire == "responses" and _should_sanitize_openai_fields(supplier):
+            # 非原生 OpenAI 上游：encrypted_content / 托管工具它们都处理不了，
+            # 无条件清洗（不再有开关）。
             out_body = _sanitize_responses_for_non_openai(out_body)
-        elif incoming_wire == "responses":
-            # openai_sanitize is disabled, but hosted tools must still be
-            # stripped: third-party backends reject them unconditionally.
-            _strip_hosted_tools_in_place(out_body)
     elif incoming_wire == "responses":
         out_body = responses_to_chat(body, tool_bridge=tool_bridge)
     else:
@@ -3635,8 +3798,10 @@ async def relay(request: Request, incoming_wire: str):
         out_body = _ensure_chat_stream_usage(out_body)
         if _is_xkiro_supplier(supplier):
             out_body = _normalize_xkiro_chat_reasoning(out_body, source_body=body)
-    if not _should_forward_prompt_cache_key(supplier):
-        out_body = _strip_prompt_cache_key(out_body)
+    # prompt_cache_key 是 OpenAI 标准的缓存路由字段，客户端给了就原样透传；没给就按
+    # 会话身份补一个，否则上游前缀缓存永远命中不了。少数网关会拒收未知参数，那种
+    # 情况由下面的 400 兜底剥掉再重发一次，并记住这家供应商别再补。
+    _apply_prompt_cache_key(out_body, request, supplier)
 
     # 被 max-tokens / 断流打断的轮次会留下悬空工具调用，上游一律 400 拒绝。
     # 在发给上游之前补占位结果，避免整段会话作废。
@@ -3744,6 +3909,26 @@ async def relay(request: Request, incoming_wire: str):
                 resp = None
                 request_body = next_body
                 applied_compat_fallbacks = applied_compat_fallbacks | {fallback}
+                if fallback == "prompt_cache_key":
+                    _CACHE_KEY_REJECTED.add(str(supplier.get("name") or ""))
+                rec["retry_count"] += 1
+                continue
+        if (
+            resp.status_code == 400
+            and "prompt_cache_key" not in applied_compat_fallbacks
+            and isinstance(request_body, dict)
+            and "prompt_cache_key" in request_body
+        ):
+            if response_error_text is None:
+                response_error_text = (await resp.aread()).decode("utf-8", "replace")
+            if _is_unsupported_parameter_error(response_error_text, "prompt_cache_key"):
+                # Responses 上游也会拒收这个参数：去掉重发一次，别让缓存字段
+                # 把整轮会话打成 400。记住这家，后面别再给它补。
+                await resp.aclose()
+                resp = None
+                request_body = _strip_prompt_cache_key(request_body)
+                applied_compat_fallbacks = applied_compat_fallbacks | {"prompt_cache_key"}
+                _CACHE_KEY_REJECTED.add(str(supplier.get("name") or ""))
                 rec["retry_count"] += 1
                 continue
         break
@@ -4165,17 +4350,6 @@ def validate_supplier(s: dict) -> str | None:
         return f"供应商 {s.get('name')} 的 wire_api 只能是 responses 或 chat"
     if s.get("vlm_prompt_mode") not in (None, "", "main-model", "template"):
         return f"供应商 {s.get('name')} 的 vlm_prompt_mode 只能是 main-model 或 template"
-    if s.get("openai_sanitize") is not None and not isinstance(s.get("openai_sanitize"), bool):
-        return f"供应商 {s.get('name')} 的 openai_sanitize 必须是布尔值"
-    responses_compat = s.get("responses_compat")
-    if responses_compat is not None and (
-        not isinstance(responses_compat, str)
-        or responses_compat.strip().lower() not in ("", "minimax")
-    ):
-        return f"供应商 {s.get('name')} 的 responses_compat 只能是空值或 minimax"
-    forward_cache_key = s.get("forward_prompt_cache_key")
-    if forward_cache_key is not None and not isinstance(forward_cache_key, bool):
-        return f"供应商 {s.get('name')} 的 forward_prompt_cache_key 必须是布尔值"
     image_handling = s.get("image_handling")
     if image_handling is not None:
         if isinstance(image_handling, str):

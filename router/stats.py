@@ -1,19 +1,91 @@
 # -*- coding: utf-8 -*-
-"""请求统计：内存记录 + stats.jsonl 持久化"""
+"""请求统计：内存记录 + stats.jsonl 持久化（超量按月份归档，绝不删历史）"""
 import datetime
 import json
+import os
 import re
+import sys
 import threading
+from pathlib import Path
 
 import paths as _paths
 
 BASE_DIR = _paths.BASE_DIR   # 程序所在目录
 STATS_FILE = _paths.STATS_FILE
-MAX_LINES = 100000   # 文件超过该行数时裁剪
-KEEP_LINES = 50000   # 裁剪后保留的行数
+MAX_LINES = 100000   # 活跃文件超过该行数时触发归档
+KEEP_LINES = 50000   # 归档后活跃文件保留的行数
+MEMORY_MAX = 120000  # 内存里最多保留多少条；更早的留在归档文件里（只在磁盘上）
+ARCHIVE_PREFIX = "stats-archive-"
 
 _lock = threading.Lock()
 _records: list = []
+_coverage: dict = {"first_ts": None, "last_ts": None, "records": 0, "archived_files": 0, "truncated": False}
+_loaded_signature = None
+
+
+def _live_signature():
+    """活跃文件的大小 + 修改时间，用来判断有没有必要重读。"""
+    try:
+        st = STATS_FILE.stat()
+        return (st.st_size, int(st.st_mtime))
+    except Exception:
+        return None
+
+
+def _archive_dir() -> Path:
+    return STATS_FILE.parent
+
+
+def _archive_path(month: str) -> Path:
+    return _archive_dir() / f"{ARCHIVE_PREFIX}{month}.jsonl"
+
+
+def _archive_files() -> list:
+    """已存在的归档文件，按文件名（= 月份）升序，最老的在前。"""
+    try:
+        return sorted(_archive_dir().glob(f"{ARCHIVE_PREFIX}*.jsonl"))
+    except Exception:
+        return []
+
+
+def _record_ts(row: dict) -> float:
+    value = row.get("ts") if isinstance(row, dict) else None
+    try:
+        return float(value or 0)
+    except Exception:
+        return 0.0
+
+
+def _month_of_line(line: str) -> str:
+    """取一行记录的时间月份，用来决定归到哪个归档文件。"""
+    try:
+        ts = float(json.loads(line).get("ts") or 0)
+        return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m")
+    except Exception:
+        return "unknown"
+
+
+def _read_rows(path: Path) -> list:
+    rows = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(row, dict):
+                    # json 每次都会新建一份键名，几十万条记录光键名就要吃掉
+                    # 几百 MB；intern 之后所有记录共用同一份键。
+                    row = {sys.intern(key): value for key, value in row.items()}
+                    _normalize_model_id(row)
+                    rows.append(row)
+    except Exception:
+        return []
+    return rows
 
 
 def _normalize_model_id(row: dict) -> None:
@@ -24,52 +96,120 @@ def _normalize_model_id(row: dict) -> None:
         row["model"] = f"{supplier}/{model}"
 
 
-def load() -> None:
-    """启动时把 stats.jsonl 载入内存，并顺手裁剪过大的文件。"""
-    global _records
+def rotate_if_needed() -> bool:
+    """活跃文件过大时，把最老的一段搬进按月份命名的归档文件。
+
+    老版本这里直接把 ``lines[-KEEP_LINES:]`` 写回文件，等于把更早的历史永久
+    删掉——「全部时间」只剩最近几个月就是这么来的。现在归档失败就不动原文件，
+    成功则原文件只留最近一段，历史一行都不丢。
+    """
     if not STATS_FILE.exists():
-        return
+        return False
     try:
         with open(STATS_FILE, "r", encoding="utf-8") as f:
             lines = f.readlines()
-        if len(lines) > MAX_LINES:
-            lines = lines[-KEEP_LINES:]
-            with open(STATS_FILE, "w", encoding="utf-8") as f:
-                f.writelines(lines)
-        rows = []
-        for ln in lines:
-            ln = ln.strip()
-            if not ln:
-                continue
-            try:
-                row = json.loads(ln)
-            except Exception:
-                continue
-            if isinstance(row, dict):
-                _normalize_model_id(row)
-                rows.append(row)
-        _records = rows
     except Exception:
-        pass
+        return False
+    if len(lines) <= MAX_LINES:
+        return False
+    keep = lines[-KEEP_LINES:]
+    buckets: dict = {}
+    for line in lines[:-KEEP_LINES]:
+        if not line.strip():
+            continue
+        buckets.setdefault(_month_of_line(line), []).append(line if line.endswith("\n") else line + "\n")
+    for month, chunk in buckets.items():
+        try:
+            with open(_archive_path(month), "a", encoding="utf-8") as f:
+                f.writelines(chunk)
+        except Exception:
+            # 归档写不进去就放弃这次轮转，宁可文件大一点也不能丢数据。
+            return False
+    try:
+        tmp = STATS_FILE.with_name(STATS_FILE.name + ".rotating")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(keep)
+        os.replace(tmp, STATS_FILE)
+    except Exception:
+        return False
+    return True
+
+
+def load() -> None:
+    """启动时载入统计：活跃文件 + 归档文件，最多 MEMORY_MAX 条（新的优先）。
+
+    控制台的「重新加载配置」也会调到这里；文件没变就直接返回，不必把几十万
+    条记录重读一遍。
+    """
+    global _records, _coverage, _loaded_signature
+    signature = _live_signature()
+    if signature is not None and signature == _loaded_signature:
+        return
+    rotate_if_needed()
+    rows = []
+    sources = [STATS_FILE] + list(reversed(_archive_files()))
+    for path in sources:
+        if len(rows) >= MEMORY_MAX:
+            break
+        rows.extend(_read_rows(path))
+    rows.sort(key=_record_ts)
+    truncated = len(rows) > MEMORY_MAX
+    if truncated:
+        rows = rows[-MEMORY_MAX:]
+    _records = rows
+    _coverage = {
+        "first_ts": _record_ts(rows[0]) if rows else None,
+        "last_ts": _record_ts(rows[-1]) if rows else None,
+        "records": len(rows),
+        "archived_files": len(_archive_files()),
+        # 归档里还有更早的记录没进内存（「全部时间」卡片只看内存里这段）
+        "truncated": bool(truncated),
+    }
+    _loaded_signature = _live_signature()
+
+
+def coverage() -> dict:
+    """当前内存里的统计覆盖到哪一段时间，给概览页显示用。"""
+    with _lock:
+        return dict(_coverage)
 
 
 def clear() -> None:
-    global _records
+    """清空统计：连归档一起删，否则「清空」之后历史又会冒出来。"""
+    global _records, _coverage, _loaded_signature
     with _lock:
         _records = []
+        _loaded_signature = None
+        _coverage = {"first_ts": None, "last_ts": None, "records": 0, "archived_files": 0, "truncated": False}
         try:
             STATS_FILE.unlink(missing_ok=True)
         except Exception:
             pass
+        for path in _archive_files():
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 def record(req: dict) -> None:
     """记录一次请求。req 字段：ts/model/supplier/upstream_wire/incoming_wire/status/http_status/
     input_tokens/output_tokens/total_tokens/duration_ms/first_token_ms/reasoning_effort/error"""
+    global _coverage
     if isinstance(req, dict):
         _normalize_model_id(req)
     with _lock:
         _records.append(req)
+        if len(_records) > MEMORY_MAX:
+            # 只砍内存里的旧条目；磁盘上仍在活跃文件里，轮转后进归档。
+            del _records[: len(_records) - MEMORY_MAX]
+        ts = _record_ts(req)
+        _coverage["records"] = len(_records)
+        if ts:
+            if not _coverage.get("last_ts") or ts > _coverage["last_ts"]:
+                _coverage["last_ts"] = ts
+            if not _coverage.get("first_ts") or ts < _coverage["first_ts"]:
+                _coverage["first_ts"] = ts
         try:
             with open(STATS_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(req, ensure_ascii=False) + "\n")
@@ -382,6 +522,7 @@ def summary(cfg: dict, model: str = "", hours: int = 24, start: float = None, en
         "avg_duration_seconds": avg_duration / 1000,
         "total_records": len(rows),
         "all_models": all_models,
+        "coverage": coverage(),
     }
 
 

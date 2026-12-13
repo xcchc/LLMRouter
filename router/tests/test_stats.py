@@ -222,5 +222,75 @@ class StatsSpeedTests(unittest.TestCase):
         self.assertEqual(result["total"]["avg_first_token_ms"], 0)
 
 
+class StatsArchiveTests(unittest.TestCase):
+    """历史只归档、不删除：文件变大时不能把更早的记录吃掉。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.path = self.dir / "stats.jsonl"
+        self.addCleanup(setattr, stats, "_records", stats._records)
+
+    def _write_rows(self, count, start_ts):
+        lines = []
+        for i in range(count):
+            lines.append(json.dumps({
+                "ts": start_ts + i * 60,
+                "model": "pixel/m",
+                "supplier": "pixel",
+                "status": "ok",
+            }))
+        self.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _patched(self):
+        return (
+            patch.object(stats, "STATS_FILE", self.path),
+            patch.object(stats, "MAX_LINES", 10),
+            patch.object(stats, "KEEP_LINES", 4),
+        )
+
+    def test_rotation_archives_instead_of_deleting(self):
+        p_file, p_max, p_keep = self._patched()
+        with p_file, p_max, p_keep:
+            self._write_rows(20, 1_700_000_000)
+            rotated = stats.rotate_if_needed()
+
+        self.assertTrue(rotated)
+        kept = self.path.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(kept), 4)
+        archived = sorted(self.dir.glob("stats-archive-*.jsonl"))
+        self.assertEqual(len(archived), 1)
+        archived_rows = archived[0].read_text(encoding="utf-8").strip().splitlines()
+        # 20 条里 16 条进归档，一行都没丢
+        self.assertEqual(len(archived_rows), 16)
+        self.assertLess(json.loads(archived_rows[0])["ts"], json.loads(kept[0])["ts"])
+
+    def test_load_reads_archive_plus_live_file(self):
+        p_file, p_max, p_keep = self._patched()
+        with p_file, p_max, p_keep:
+            self._write_rows(20, 1_700_000_000)
+            stats.rotate_if_needed()
+            stats.load()
+
+        self.assertEqual(len(stats._records), 20)
+        timestamps = [row["ts"] for row in stats._records]
+        self.assertEqual(timestamps, sorted(timestamps))
+        self.assertEqual(stats.coverage()["records"], 20)
+        self.assertEqual(stats.coverage()["archived_files"], 1)
+
+    def test_clear_also_removes_archives(self):
+        p_file, p_max, p_keep = self._patched()
+        with p_file, p_max, p_keep:
+            self._write_rows(20, 1_700_000_000)
+            stats.rotate_if_needed()
+            stats.load()
+            stats.clear()
+
+            self.assertEqual(stats._records, [])
+            self.assertEqual(list(self.dir.glob("stats-archive-*.jsonl")), [])
+            self.assertFalse(self.path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

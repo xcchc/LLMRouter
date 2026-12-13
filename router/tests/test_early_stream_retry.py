@@ -14,6 +14,12 @@ import httpx
 import router
 
 ERROR_FRAME = b'data: {"error":{"message":"Upstream service temporarily unavailable"}}\n\n'
+# new-api / one-api 系网关的错误帧：错误字段平铺在顶层，没有 error 包装。
+# 实测 pixel 中转的 Responses 通道就返回这个形状，router 必须把 message 透出去。
+FLAT_ERROR_FRAME = (
+    b'event: error\n'
+    b'data: {"type":"error","code":"bad_response","message":"upstream aborted early"}\n\n'
+)
 CONTENT_FRAME = b'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
 ROLE_FRAME = b'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n'
 TAIL_FRAMES = (
@@ -154,6 +160,33 @@ class EarlyStreamRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[0]["status"], "error")
         self.assertEqual(records[0]["retry_count"], router.EARLY_STREAM_MAX_RETRIES)
         self.assertIn("Upstream service temporarily unavailable", records[0]["error"])
+
+    async def test_flat_error_frame_message_reaches_client_and_stats(self):
+        """网关式错误帧（顶层 code/message）的真实文案不能丢。
+
+        以前 ``_event_error_text`` 只认 ``obj["error"]``，这类帧会被兜底成
+        「上游返回了错误事件」，客户端只看到一句没有信息量的报错。
+        """
+        payload, records, calls = await self._run([(FLAT_ERROR_FRAME,)])
+
+        self.assertEqual(calls, router.EARLY_STREAM_MAX_RETRIES + 1)
+        self.assertIn(b"upstream aborted early", payload)
+        self.assertNotIn("上游返回了错误事件".encode("utf-8"), payload)
+        self.assertEqual(records[0]["status"], "error")
+        self.assertIn("upstream aborted early", records[0]["error"])
+
+    async def test_flat_error_frame_is_retried_then_succeeds(self):
+        """同一类错误帧在重发预算内仍应被隐藏，只把成功的那次交给客户端。"""
+        payload, records, calls = await self._run([
+            (FLAT_ERROR_FRAME,),
+            (CONTENT_FRAME + TAIL_FRAMES,),
+        ])
+
+        self.assertEqual(calls, 2)
+        self.assertIn(b'"content":"ok"', payload)
+        self.assertNotIn(b"upstream aborted early", payload)
+        self.assertEqual(records[0]["status"], "ok")
+        self.assertEqual(records[0]["retry_count"], 1)
 
     async def test_transport_error_before_content_is_retried(self):
         payload, records, calls = await self._run([

@@ -11,6 +11,7 @@
 
 - `config.json`：真实运行配置，包含 API Key，禁止提交或外传。
 - `stats.jsonl`：本地运行统计，缺失时程序会自动创建。
+- `stats-archive-YYYY-MM.jsonl`：滚动归档的历史统计。活跃文件超过 10 万行时，最老的一半按月份搬进这里（不删除），启动时按新的优先载入内存（上限 12 万条）。想查更早的请求直接看这些文件，别手动删 `stats.jsonl`。
 - `crash.log` 和其他日志：仅用于本地排错，不进入版本控制或发布包。
 - `LLMRouter.exe`：本机手动运行版，作为构建产物忽略；公开二进制应通过 Release 单独发布。
 - `LLMRouter.new.exe` / `LLMRouter.previous.exe`：一键更新时使用的暂存与备份文件，更新完成后会被清理。

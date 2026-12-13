@@ -94,14 +94,14 @@ Copy-Item config.example.json config.json
 - `open_browser`：是否使用浏览器模式。
 - `suppliers`：上游供应商列表，包含名称、接口地址、API Key、协议和可选模型列表。
 - `wire_api`：上游协议，可选 `responses` 或 `chat`。
-- `openai_sanitize`：是否在转发到非原生 OpenAI Responses 上游前转换 Codex 的 `agent_message` 并解包 `encrypted_content`；缺省为 `true`。
-- `responses_compat`：Responses 上游的专用兼容模式，可选 `""` 或 `"minimax"`；只有 MiniMax M3 供应商需要设置为 `"minimax"`。
-- `forward_prompt_cache_key`：是否把 Codex 的 `prompt_cache_key` 原样透传给上游；仅在上游确实支持缓存键时开启，默认关闭。
+- `prompt_cache_key`：客户端带上就原样透传给上游（缓存命中靠它），路由器不再按供应商开关；只有上游明确报「不支持该参数」时才由兜底逻辑剥掉后重发一次。
 - `model_map`：公开模型名到供应商名的显式映射，键就是 `<供应商>/<模型名>`（值只作标注，选路只看键）。
 - `default_supplier`：已废弃。Router 不再按默认供应商兜底，模型名必须带供应商前缀。
 - `model_blacklist`：不在合并模型列表中展示的模型。
 - `image_handling`：按模型配置图片处理模式，取值为 `send-as-is`、`strip` 或 `vlm`。
-- `agent_profiles`：Agent 接入预设。`default_model` 为该 Agent 的默认模型，仅当客户端未指定模型时填入（客户端选的模型永远原样使用）；`reasoning_effort` 为该 Agent 的推理档位，仅当请求未显式携带档位时生效。推理强度不再按模型（`model_reasoning_efforts`）固定注入；按模型的兼容覆盖（`model_overrides`）已移除，`openai_sanitize` / `forward_prompt_cache_key` 请在供应商上设置。
+- `agent_profiles`：Agent 接入预设。`default_model` 为该 Agent 的默认模型，仅当客户端未指定模型时填入（客户端选的模型永远原样使用）；`reasoning_effort` 为该 Agent 的推理档位，仅当请求未显式携带档位时生效。推理强度不再按模型（`model_reasoning_efforts`）固定注入；按模型的兼容覆盖（`model_overrides`）已移除。
+
+> 已移除的客户端专用开关：`openai_sanitize`（控制台的「Codex 加密字段」）、`responses_compat`、`forward_prompt_cache_key`。前者的清洗改按上游身份自动判断（原生 OpenAI 透传，其余一律清洗），`responses_compat` 改按域名自动识别 MiniMax，缓存键改为始终透传。老配置里残留的这些键会被忽略，重新保存一次供应商即可清掉。
 
 ### 模型命名：`<供应商>/<模型名>`
 

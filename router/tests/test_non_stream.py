@@ -307,13 +307,13 @@ class PromptCacheKeyForwardTests(unittest.IsolatedAsyncioTestCase):
             response = await router.relay(FakeRequest(request_body), "responses")
         return response, records
 
-    async def test_relay_forwards_prompt_cache_key_when_explicitly_enabled(self):
+    async def test_relay_forwards_prompt_cache_key_by_default(self):
+        """prompt_cache_key 是 OpenAI 标准的缓存字段：没有开关，一律透传。"""
         supplier = {
             "name": "pixel",
             "base_url": "https://provider.example/v1",
             "api_key": "test-key",
             "wire_api": "responses",
-            "forward_prompt_cache_key": True,
         }
         body = {
             "model": "gpt-5.6-sol",
@@ -334,15 +334,16 @@ class PromptCacheKeyForwardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         sent = json.loads(StaticJsonClient.requests[0].content)
         self.assertEqual(sent["prompt_cache_key"], "019ff4a7-4a62-7653-87ea-696b0e6f1047")
+        # 非原生 OpenAI 上游照旧清洗 encrypted_content / agent_message
         self.assertEqual(sent["input"][0]["type"], "message")
 
-    async def test_relay_strips_prompt_cache_key_when_not_opt_in(self):
+    async def test_relay_keeps_prompt_cache_key_without_any_supplier_flag(self):
+        """老配置里没有 forward_prompt_cache_key 也照样透传。"""
         supplier = {
             "name": "responses-provider",
             "base_url": "https://provider.example/v1",
             "api_key": "test-key",
             "wire_api": "responses",
-            "openai_sanitize": False,
         }
         body = {
             "model": "same-model",
@@ -355,34 +356,32 @@ class PromptCacheKeyForwardTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 200)
         sent = json.loads(StaticJsonClient.requests[0].content)
-        self.assertNotIn("prompt_cache_key", sent)
+        self.assertEqual(sent["prompt_cache_key"], "019ff4a7-4a62-7653-87ea-696b0e6f1047")
 
-    def test_should_forward_prompt_cache_key_only_for_explicit_true(self):
-        self.assertTrue(router._should_forward_prompt_cache_key(
-            {"forward_prompt_cache_key": True}
-        ))
-        self.assertFalse(router._should_forward_prompt_cache_key(
-            {"forward_prompt_cache_key": False}
-        ))
-        self.assertFalse(router._should_forward_prompt_cache_key({}))
-        self.assertFalse(router._should_forward_prompt_cache_key(None))
-
-    def test_validate_supplier_requires_boolean_forward_prompt_cache_key(self):
-        base = {
-            "name": "pixel",
-            "base_url": "https://provider.example/v1",
-            "api_key": "test-key",
-            "wire_api": "responses",
+    def test_unsupported_prompt_cache_key_is_dropped_once_as_a_fallback(self):
+        """网关真拒收这个字段时，兜底剥掉重发，别让缓存字段把整轮打成 400。"""
+        body = {
+            "model": "same-model",
+            "stream": True,
+            "prompt_cache_key": "019ff4a7-4a62-7653-87ea-696b0e6f1047",
         }
-        self.assertIsNone(router.validate_supplier(
-            {**base, "forward_prompt_cache_key": True}
-        ))
-        self.assertIsNone(router.validate_supplier(
-            {**base, "forward_prompt_cache_key": False}
-        ))
-        self.assertIsNotNone(router.validate_supplier(
-            {**base, "forward_prompt_cache_key": "true"}
-        ))
+        error = '{"error":{"message":"Unsupported parameter: prompt_cache_key"}}'
+
+        next_body, fallback = router._next_chat_compat_fallback(body, 400, error, ())
+
+        self.assertEqual(fallback, "prompt_cache_key")
+        self.assertNotIn("prompt_cache_key", next_body)
+        # 已经降级过一次就不再无限重发
+        self.assertEqual(
+            router._next_chat_compat_fallback(next_body, 400, error, ("prompt_cache_key",)),
+            (None, None),
+        )
+
+    def test_sanitizing_follows_the_upstream_identity(self):
+        """第三方 Responses 上游一律清洗；原生 OpenAI 原样透传（不再有开关）。"""
+        self.assertTrue(router._should_sanitize_openai_fields({"base_url": "https://api.ai-pixel.online"}))
+        self.assertTrue(router._should_sanitize_openai_fields({"base_url": "https://api.xkiro.com/v1"}))
+        self.assertFalse(router._should_sanitize_openai_fields({"base_url": "https://api.openai.com/v1"}))
 
 
 if __name__ == "__main__":

@@ -31,9 +31,23 @@ MINIMAX_SENSITIVE_IMAGE_PLACEHOLDER = "[图片已被 MiniMax 内容安全拒绝]
 
 
 def is_minimax_responses_supplier(supplier: dict) -> bool:
+    """判断上游是不是 MiniMax 的 Responses 通道。
+
+    以前靠配置项 ``responses_compat: minimax`` 手工指定，现在按域名自动识别
+    （``api.minimaxi.com``、``api.minimax.io`` …），供应商配置里不再保留这个
+    字段；老配置里残留的值仍然生效，避免升级后行为突变。
+    """
     if not isinstance(supplier, dict):
         return False
-    return str(supplier.get("responses_compat") or "").strip().lower() == "minimax"
+    if str(supplier.get("responses_compat") or "").strip().lower() == "minimax":
+        return True
+    base = str(supplier.get("base_url") or "").strip().lower()
+    if not base:
+        return False
+    from urllib.parse import urlparse
+
+    host = (urlparse(base if "://" in base else f"//{base}").netloc or "").split(":")[0]
+    return host == "minimax.io" or host.endswith(".minimax.io") or host == "minimaxi.com" or host.endswith(".minimaxi.com")
 
 
 def _normalize_image(part: dict) -> dict:

@@ -5,27 +5,23 @@ import router
 
 
 class ModelCatalogTests(unittest.IsolatedAsyncioTestCase):
-    async def test_find_supplier_returns_supplier_settings_as_is(self):
-        supplier = {"name": "pixel", "openai_sanitize": True, "forward_prompt_cache_key": False}
+    async def test_find_supplier_returns_a_copy_of_the_supplier_settings(self):
+        supplier = {"name": "pixel", "wire_api": "chat", "models": ["deepseek-v4.1-flash"]}
         cfg = {
             "suppliers": [supplier],
             "model_map": {"pixel/gpt-5.6-sol": "pixel"},
             "model_overrides": {
-                "pixel/gpt-5.6-sol": {
-                    "openai_sanitize": False,
-                    "forward_prompt_cache_key": True,
-                },
+                "pixel/gpt-5.6-sol": {"wire_api": "responses"},
             },
         }
 
         resolved = await router.find_supplier(cfg, "pixel/gpt-5.6-sol")
 
         self.assertEqual(resolved["name"], "pixel")
-        self.assertIs(resolved["openai_sanitize"], True)
-        self.assertIs(resolved["forward_prompt_cache_key"], False)
+        # 覆盖项不在这里生效：find_supplier 只负责原样（深拷贝）返回供应商
+        self.assertEqual(resolved["wire_api"], "chat")
         self.assertIsNot(resolved, supplier)
-        self.assertIs(supplier["openai_sanitize"], True)
-        self.assertIs(supplier["forward_prompt_cache_key"], False)
+        self.assertEqual(supplier["wire_api"], "chat")
 
     def test_supplier_name_cannot_contain_the_public_id_separator(self):
         base = {"name": "xkiro", "base_url": "https://api.xkiro.com/v1"}

@@ -165,6 +165,7 @@ textarea{width:100%;min-height:70px;resize:vertical}
       </div>
       <span class="muted" style="font-size:12px">统计卡、图表、表格都按所选模型和时间统计</span>
     </div>
+    <div class="muted" id="dataRange" style="font-size:12px;margin:-6px 0 12px"></div>
     <div class="grid2">
       <div class="card"><h3 id="titleChartReq">近 24 小时请求量</h3><canvas id="chartReq" height="88" style="width:100%;height:88px;display:block"></canvas></div>
       <div class="card"><h3 id="titleChartTok">近 24 小时 Token 用量</h3><canvas id="chartTok" height="88" style="width:100%;height:88px;display:block"></canvas></div>
@@ -186,6 +187,7 @@ textarea{width:100%;min-height:70px;resize:vertical}
   </section>
 
   <section id="tab-suppliers" class="tabpane">
+    <p class="muted" style="margin:0 0 10px">供应商只需要<b>地址、密钥、协议</b>三件事：协议转换、上游专有字段清洗、prompt_cache_key 透传、OpenCode 会话头都由路由器自动处理，不再按客户端逐个开关。价格只用于统计估算。</p>
     <div class="toolbar">
       <button class="btn primary" id="btnAddSupplier">＋ 新增供应商</button>
       <button class="btn ghost" id="btnRefreshSuppliers">刷新</button>
@@ -217,7 +219,7 @@ textarea{width:100%;min-height:70px;resize:vertical}
     <div class="card">
       <h3>基础设置</h3>
         <div class="form-row"><label>端口（修改后需退出软件并手动重新启动）</label><input id="setPort" type="number" min="1" max="65535"></div>
-      <div class="form-row" style="margin-top:6px"><label>Codex++ 供应商地址</label>
+      <div class="form-row" style="margin-top:6px"><label>API 地址（Base URL，填到客户端里）</label>
         <code id="baseUrl" style="background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px;color:var(--acc2);user-select:all">http://127.0.0.1:8765/v1</code>
         <button class="btn sm" id="btnCopyUrl">复制</button>
       </div>
@@ -415,6 +417,17 @@ async function loadOverview(){
     if(tp.start) params.set('start', tp.start);
     if(tp.end) params.set('end', tp.end);
     const s = await api('/api/stats/summary?' + params.toString());
+    // 数据覆盖到哪一天：让「全部」不再是黑盒（更早的记录放在 stats-archive-*.jsonl）。
+    const cov = s.coverage || {};
+    const dayText = ts => ts ? new Date(ts * 1000).toLocaleDateString('zh-CN') : '';
+    let rangeText = '';
+    if(cov.first_ts){
+      rangeText = `数据覆盖 ${dayText(cov.first_ts)} → ${dayText(cov.last_ts)} · 已载入 ${nfmt(cov.records)} 条`;
+      if(cov.archived_files) rangeText += ` · 归档文件 ${cov.archived_files} 个`;
+      if(cov.truncated) rangeText += '（更早的记录仍在归档文件里，未参与「全部」统计）';
+    }
+    const rangeEl = $('#dataRange');
+    if(rangeEl) rangeEl.textContent = rangeText;
     const filterSel = $('#chartFilter');
     if(filterSel){
       const models = s.all_models || [];
@@ -504,16 +517,12 @@ async function loadSuppliers(){
       const vlmCount = imageModes.filter(v => v === 'vlm').length;
       const stripCount = imageModes.filter(v => v === 'strip').length;
       const imageSummary = [vlmCount ? `VLM ${vlmCount}` : '', stripCount ? `省略 ${stripCount}` : ''].filter(Boolean).join(' · ') || '全部原样发送';
-      const sanitizeText = s.openai_sanitize === false ? '原样透传' : (s.openai_sanitize === true ? '始终清洗' : '自动清洗');
-      const compatText = s.responses_compat === 'minimax' ? '<span class="badge">MiniMax Compat</span>' : '';
-      const cacheForwardText = s.forward_prompt_cache_key ? '<span class="badge">缓存键透传</span>' : '';
       return `<div class="card supplier-card">
-        <div class="head"><span class="name">${esc(s.name)}</span><span class="badge ${s.wire_api === 'chat' ? 'chat' : ''}">${esc(s.wire_api || 'responses')}</span>${compatText}${cacheForwardText}</div>
+        <div class="head"><span class="name">${esc(s.name)}</span><span class="badge ${s.wire_api === 'chat' ? 'chat' : ''}">${esc(s.wire_api || 'responses')}</span></div>
         <div class="row">地址：<b>${esc(s.base_url)}</b></div>
         <div class="row">Key：<b>${key}</b></div>
         <div class="row">手动模型：<b>${(s.models || []).length} 个</b>（其余自动获取）</div>
         <div class="row">图片处理：<b>${imageSummary}</b>${vlmCount && s.vlm_supplier ? ' · ' + esc(s.vlm_supplier) + ' / ' + esc(s.vlm_model || '') + ' · ' + (s.vlm_prompt_mode === 'template' ? '内置模板' : '主模型规划') : ''}</div>
-        <div class="row">Codex 加密字段：<b>${sanitizeText}</b></div>
         <div class="row">隐藏模型：<b>${((cfg.model_blacklist || {})[s.name] || []).length} 个</b>（模型列表里"隐藏"的）</div>
         <div class="row">价格：<b>${price}</b>（元/百万tokens，可选）</div>
         <div class="ops">
@@ -569,16 +578,6 @@ function openSupplierModal(name){
         <option value="responses" ${s && s.wire_api === 'chat' ? '' : 'selected'}>responses（OpenAI Responses 接口）</option>
         <option value="chat" ${s && s.wire_api === 'chat' ? 'selected' : ''}>chat（Chat Completions 接口）</option>
       </select></div>
-      <div class="field"><label>Codex 加密字段</label><select id="fSanitize">
-        <option value="auto" ${!s || s.openai_sanitize == null ? 'selected' : ''}>自动（非原生 OpenAI 上游清洗）</option>
-        <option value="true" ${s && s.openai_sanitize === true ? 'selected' : ''}>始终清洗</option>
-        <option value="false" ${s && s.openai_sanitize === false ? 'selected' : ''}>原样透传</option>
-      </select></div>
-      <div class="field"><label>Responses 兼容模式（仅 Responses 上游生效）</label><select id="fResponsesCompat">
-        <option value="" ${!s || !s.responses_compat ? 'selected' : ''}>无（原样透传）</option>
-        <option value="minimax" ${s && s.responses_compat === 'minimax' ? 'selected' : ''}>MiniMax 协议兼容</option>
-      </select></div>
-      <div class="field"><label><input type="checkbox" id="fForwardPromptCache" ${s && s.forward_prompt_cache_key ? 'checked' : ''}> 透传 prompt_cache_key（仅上游支持时开启，可显著提高缓存命中）</label></div>
       <div class="field"><label>手动模型列表（可选，每行一个；留空则自动从上游获取）</label><textarea id="fModels" placeholder="gpt-5.6-sol&#10;deepseek-v4-flash">${esc((s && s.models || []).join('\n'))}</textarea></div>
       <div class="field"><label>图片处理模式（按模型选择；选择 VLM 后可设置视觉辅助供应商和视觉模型）</label><div id="fImageModeRows"></div></div>
       <div id="fVlmFields" style="display:none">
@@ -684,8 +683,6 @@ function openSupplierModal(name){
         base_url: ($('#fBase').value || '').trim(),
         api_key: ($('#fKey').value || '').trim(),
         wire_api: $('#fWire').value,
-        responses_compat: $('#fResponsesCompat').value,
-        forward_prompt_cache_key: $('#fForwardPromptCache').checked,
         models: ($('#fModels').value || '').split('\n').map(x => x.trim()).filter(Boolean),
         image_handling: currentImageHandling(),
         vlm_supplier: ($('#fVlmSupplier').value || '').trim(),
@@ -695,8 +692,6 @@ function openSupplierModal(name){
         price_output_per_1m: Number($('#fPOut').value) || 0,
         price_input_cached_per_1m: Number($('#fCIn').value) || 0,
       };
-      const sanitizeMode = $('#fSanitize').value;
-      if(sanitizeMode !== 'auto') data.openai_sanitize = sanitizeMode === 'true';
       if(!data.name || !data.base_url){ toast('名称和接口地址不能为空', 'bad'); return; }
       if(Object.values(data.image_handling).includes('vlm') && (!data.vlm_supplier || !data.vlm_model)){
         toast('选择 VLM 后，请同时选择视觉辅助供应商和视觉模型', 'bad'); return;

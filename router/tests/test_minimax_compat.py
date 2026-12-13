@@ -170,12 +170,15 @@ class MiniMaxSanitizerTests(unittest.TestCase):
         self.assertIn("query", json.dumps(sanitized["input"][1], ensure_ascii=False))
         self.assertEqual(sanitized["input"][2]["type"], "reasoning")
 
-    def test_validate_supplier_accepts_only_empty_or_minimax(self):
-        base = {"name": "pengm3", "base_url": "https://api.minimaxi.com/v1"}
-        self.assertIsNone(router.validate_supplier({**base, "responses_compat": "minimax"}))
-        self.assertIsNone(router.validate_supplier({**base, "responses_compat": ""}))
-        self.assertIsNotNone(router.validate_supplier({**base, "responses_compat": "openai"}))
-        self.assertIsNotNone(router.validate_supplier({**base, "responses_compat": 1}))
+    def test_minimax_is_detected_from_the_upstream_host(self):
+        """兼容模式不再由配置项指定，按域名自动识别；老字段仍兼容。"""
+        self.assertTrue(router._is_minimax_responses_supplier({"base_url": "https://api.minimaxi.com/v1"}))
+        self.assertTrue(router._is_minimax_responses_supplier({"base_url": "https://api.minimax.io/v1"}))
+        self.assertTrue(router._is_minimax_responses_supplier(
+            {"base_url": "https://relay.example/v1", "responses_compat": "minimax"}
+        ))
+        self.assertFalse(router._is_minimax_responses_supplier({"base_url": "https://api.ai-pixel.online"}))
+        self.assertFalse(router._is_minimax_responses_supplier({}))
 
     def test_sensitive_image_error_detection(self):
         self.assertTrue(router._minimax_sensitive_image_error(
