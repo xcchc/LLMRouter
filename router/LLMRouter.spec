@@ -92,7 +92,7 @@ if sys.platform == 'darwin':
         # 依赖 Pillow 的 ICNS 编码器，出问题时报错很隐晦）。
         icon='icon.icns',
         bundle_identifier='com.xcchc.llmrouter',
-        version='1.0.1',
+        version='1.0.2',
         info_plist={
             'CFBundleDisplayName': 'LLM Router',
             'NSHighResolutionCapable': True,
