@@ -48,6 +48,21 @@
 
 需要在 Router 正在使用时准备更新，可把新文件暂存为 `LLMRouter.new.exe`，然后在 EXE 版设置页点击“更新并重启”：脚本会等待旧进程退出、替换文件、校验哈希并启动新版。源码模式仍使用 `apply-update.bat` 手动兜底。
 
+## 发布新版本
+
+Windows 与 macOS 的发布包统一由 GitHub Actions 构建，本地不需要再手动打包发布版：
+
+```bash
+git tag v1.0.3
+git push origin v1.0.3
+```
+
+`.github/workflows/release.yml` 会并行构建 Windows exe 和两个 macOS 架构的 zip，跑打包自检与网关冒烟测试，然后创建 GitHub Release 并把三个产物挂上去；正文里的 SHA256 校验表由 `.github/release-notes.py` 按实际产物生成，改动清单取自上一个标签以来的提交。
+
+- macOS 包版本号取自标签（工作流注入 `LLMROUTER_VERSION`），不用再手动改 `LLMRouter.spec`；本地直接跑 `build.bat` 时回退到 spec 里的默认值。
+- 想先演练一遍，可在 Actions 页面手动触发 Release 工作流：`dry_run` 默认 `true`，只构建和冒烟测试，不创建 Release。
+- 标签一旦推送就会公开，删掉需要手动清理 Release 和 tag；打标签前先确认 `main` 上测试通过。
+
 ## 一键更新流程（EXE 版）
 
 - 将构建产物复制为同目录 `LLMRouter.new.exe`。

@@ -5,6 +5,7 @@
 - macOS：onedir + BUNDLE，产出 dist/LLMRouter.app（内含 Contents/MacOS/LLMRouter）。
   图标用仓库里预先生成好的 icon.icns。
 """
+import os
 import sys
 
 from PyInstaller.utils.hooks import collect_all
@@ -92,7 +93,9 @@ if sys.platform == 'darwin':
         # 依赖 Pillow 的 ICNS 编码器，出问题时报错很隐晦）。
         icon='icon.icns',
         bundle_identifier='com.xcchc.llmrouter',
-        version='1.0.2',
+        # 版本号优先取 CI 注入的标签号（release 工作流会设置 LLMROUTER_VERSION），
+        # 本地直接跑 build.bat 时退回这里的默认值。
+        version=os.environ.get('LLMROUTER_VERSION') or '1.0.2',
         info_plist={
             'CFBundleDisplayName': 'LLM Router',
             'NSHighResolutionCapable': True,
