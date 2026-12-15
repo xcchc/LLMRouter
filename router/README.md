@@ -28,8 +28,8 @@ Router 的目标是让 DeepSeek 和其他 Chat 协议模型在 Codex 中尽可�
 - 某些 Chat 上游不接受强制 `tool_choice`，或会返回非标准工具调用字段。这类差异需要由具体供应商适配。
 - 图片会映射为 Chat `image_url`。Router 支持按模型配置三种处理模式：`send-as-is` 原样发送、`strip` 替换为文本占位、`vlm` 先交给视觉辅助供应商生成描述再注入请求。仅接受文本的模型应使用 `strip` 或 `vlm`。
 - MiniMax M3 的 Responses 子集只接受 `message` / `function_call` / `function_call_output` / `reasoning` 和标准 `function` 工具。Router 按上游域名自动识别 MiniMax（`api.minimaxi.com` / `api.minimax.io`），把 Codex 历史里的 `tool_search_call`、`tool_search_output`、`custom_tool_call`、`custom_tool_call_output`、`agent_message` 降级为标准 Responses；M3 仍默认发送图片，只有收到 `1026 image is sensitive` 内容安全错误时才单次替换问题图片后重试。原来的 `responses_compat` 字段已移除（老配置里残留的值仍然生效）。
-- `prompt_cache_key` 一律原样透传给上游，不再有 `forward_prompt_cache_key` 开关；只有上游明确报「不支持该参数」时，Router 才剥掉它并重发一次，避免一次 400 毁掉整轮会话。
-- OpenCode（`opencode.ai`）要求 `x-opencode-session`，否则直接回 `400 MissingSessionID`。Router 会按顺序取：客户端自带的会话头（`session-id` / `session_id` / `thread-id` / `x-session-affinity` / `x-opencode-session`）→ `prompt_cache_key` → 对话开头第一条真实用户消息的指纹。像 DSH 这种既不传会话头也不传缓存键的客户端，因此也能稳定落在同一个上游会话上。
+- 提示词缓存：`prompt_cache_key` 对 OpenAI 兼容模型通用；`prompt_cache_retention`、`prompt_cache_options` 和内容块 `prompt_cache_breakpoint` 只对 GPT 系模型保留（显式断点要求 GPT-5.6+）。这些字段会在 Responses/Chat 协议转换中保留；上游明确报「不支持该参数」时逐项剥掉并重发一次，Router 按「供应商 + 上游地址 + 协议 + 上游模型 + 凭证指纹」记住一段时间，不会因为同一供应商下另一个模型/分组拒收就影响全部请求。客户端没带会话标识时，Router 会按会话头、`metadata.user_id` 或对话开头派生 `prompt_cache_key`。上下文压缩会改写对话开头，派生的键和上游前缀缓存都会发生变化；长会话建议客户端发送稳定会话 id，并按需请求长缓存保留（例如 DSH 的 `cacheRetention: long` / `compat.promptCacheKeyMode`）。缓存属于上游渠道/账号，切换渠道不会共享。
+- OpenCode（`opencode.ai`）要求 `x-opencode-session`，否则直接回 `400 MissingSessionID`。Router 会按顺序取：客户端自带的会话头（`session-id` / `session_id` / `thread-id` / `x-session-affinity` / `x-session-id` / `x-opencode-session`）或 `metadata.user_id` 里的会话 id → `prompt_cache_key` → 对话开头第一条真实用户消息的指纹。像 DSH 这种既不传会话头也不传缓存键的客户端，因此也能稳定落在同一个上游会话上。
 - Responses 的内嵌文件和音频没有通用的 Chat 等价格式，目前不能保证保真转换。Codex 读取本地文件时应优先使用客户端文件工具。
 - Chat 流没有原生 `phase`。Router 需要等到文本结束或出现工具调用后，才能可靠区分 commentary 与 final answer，因此首段文本的显示时机无法做到与原生 Responses 完全一致。
 - 上游在流式响应开始后中断时，Router 不能透明重试整次生成，否则可能产生重复文本或重复工具调用。
@@ -128,7 +128,7 @@ Copy-Item config.example.json config.json
 - `open_browser`：是否使用浏览器模式。
 - `suppliers`：供应商列表，包含名称、接口地址、API Key、上游协议和可选模型列表。
 - `wire_api`：上游协议，可选 `responses` 或 `chat`。
-- `prompt_cache_key`：客户端带了这个字段就原样透传给上游，没有开关；上游明确报「不支持该参数」时 Router 会剥掉后重发一次。已移除的客户端专用字段：`openai_sanitize`（清洗改为按上游身份自动判断）、`responses_compat`（改为按域名识别 MiniMax）、`forward_prompt_cache_key`（改为始终透传）——老配置里残留的值会被忽略。
+- `prompt_cache_key` / `prompt_cache_retention` / `prompt_cache_options`：`prompt_cache_key` 对所有 OpenAI 兼容模型透传；后两项仅对 GPT 系模型保留。上游明确报「不支持该参数」时 Router 会逐项剥掉后重发一次，并按目标（供应商 + 上游地址 + 协议 + 模型 + 凭证指纹）记住一段时间。客户端没带会话标识时会派生一个会话级 `prompt_cache_key`。已移除的客户端专用字段：`openai_sanitize`（清洗改为按上游身份自动判断）、`responses_compat`（改为按域名识别 MiniMax）、`forward_prompt_cache_key`（改为始终透传）——老配置里残留的值会被忽略。
 - `image_handling`：供应商内按模型名配置图片处理模式，取值为 `send-as-is`、`strip` 或 `vlm`；缺省为 `send-as-is`。
 - `vlm_supplier`：`vlm` 模式使用的视觉辅助供应商名称，复用其 `base_url` 和 `api_key`。
 - `vlm_model`：视觉辅助供应商使用的视觉模型名，例如 `gpt-5.6-luna`。

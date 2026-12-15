@@ -684,10 +684,15 @@ def _strip_prompt_cache_key(body: dict) -> dict:
     正常路径一律透传（缓存命中靠这个字段），只有网关真拒收时才降级，
     免得一次 400 让整段会话作废。
     """
-    if not isinstance(body, dict) or "prompt_cache_key" not in body:
+    return _without_field(body, "prompt_cache_key")
+
+
+def _without_field(body: dict, field: str) -> dict:
+    """去掉一个顶层字段，保持原对象不变。"""
+    if not isinstance(body, dict) or field not in body:
         return body
     sanitized = copy.deepcopy(body)
-    sanitized.pop("prompt_cache_key", None)
+    sanitized.pop(field, None)
     return sanitized
 
 
@@ -705,7 +710,7 @@ def _ensure_chat_stream_usage(body: dict) -> dict:
     return out
 
 
-def _responses_content_to_chat(content):
+def _responses_content_to_chat(content, allow_cache_breakpoint: bool = False):
     """Responses message content -> Chat content；图片保留为 image_url。"""
     if content is None or isinstance(content, str):
         return content or ""
@@ -714,6 +719,7 @@ def _responses_content_to_chat(content):
     text_parts = []
     chat_parts = []
     has_media = False
+    has_cache_marker = False
     for part in content:
         if isinstance(part, str):
             text_parts.append(part)
@@ -726,7 +732,11 @@ def _responses_content_to_chat(content):
             text = str(part.get("text", ""))
             if text:
                 text_parts.append(text)
-                chat_parts.append({"type": "text", "text": text})
+                chat_part = {"type": "text", "text": text}
+                if allow_cache_breakpoint and part.get("prompt_cache_breakpoint") is not None:
+                    chat_part["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
+                    has_cache_marker = True
+                chat_parts.append(chat_part)
         elif t == "input_image":
             image_url = part.get("image_url") or part.get("url")
             if isinstance(image_url, dict):
@@ -735,22 +745,26 @@ def _responses_content_to_chat(content):
                 detail = part.get("detail") or "auto"
                 if detail == "original":
                     detail = "high"
-                chat_parts.append({
+                chat_part = {
                     "type": "image_url",
                     "image_url": {"url": image_url, "detail": detail},
-                })
+                }
+                if allow_cache_breakpoint and part.get("prompt_cache_breakpoint") is not None:
+                    chat_part["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
+                    has_cache_marker = True
+                chat_parts.append(chat_part)
                 has_media = True
         elif t == "input_file":
             label = part.get("filename") or part.get("file_id") or "附件"
             text = f"[文件: {label}]"
             text_parts.append(text)
             chat_parts.append({"type": "text", "text": text})
-    if has_media:
+    if has_media or has_cache_marker:
         return chat_parts
     return "\n\n".join(p for p in text_parts if p)
 
 
-def _chat_content_to_responses(content, assistant: bool = False) -> list:
+def _chat_content_to_responses(content, assistant: bool = False, allow_cache_breakpoint: bool = False) -> list:
     part_type = "output_text" if assistant else "input_text"
     if content is None:
         return []
@@ -770,7 +784,10 @@ def _chat_content_to_responses(content, assistant: bool = False) -> list:
         if t in ("text", "input_text", "output_text"):
             text = str(part.get("text", ""))
             if text:
-                parts.append({"type": part_type, "text": text})
+                converted = {"type": part_type, "text": text}
+                if allow_cache_breakpoint and part.get("prompt_cache_breakpoint") is not None:
+                    converted["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
+                parts.append(converted)
         elif not assistant and t in ("image_url", "input_image"):
             image = part.get("image_url") or part.get("url")
             detail = part.get("detail") or "auto"
@@ -778,7 +795,10 @@ def _chat_content_to_responses(content, assistant: bool = False) -> list:
                 detail = image.get("detail") or detail
                 image = image.get("url")
             if image:
-                parts.append({"type": "input_image", "image_url": image, "detail": detail})
+                converted = {"type": "input_image", "image_url": image, "detail": detail}
+                if allow_cache_breakpoint and part.get("prompt_cache_breakpoint") is not None:
+                    converted["prompt_cache_breakpoint"] = part["prompt_cache_breakpoint"]
+                parts.append(converted)
     return parts
 
 
@@ -918,6 +938,7 @@ def _custom_tool_names(body: dict) -> set:
 def responses_to_chat(body: dict, tool_bridge=None) -> dict:
     """Responses 请求体 -> Chat Completions 请求体"""
     tool_bridge = tool_bridge or _build_tool_bridge(body)
+    allow_cache_breakpoint = _openai_cache_capabilities(body.get("model"))[1]
     messages = []
     assistant_message = None
     pending_tool_media = []
@@ -1009,7 +1030,12 @@ def responses_to_chat(body: dict, tool_bridge=None) -> dict:
                     append_assistant_text(_content_to_text(item.get("content")))
                 else:
                     flush_assistant_message()
-                    messages.append({"role": role, "content": _responses_content_to_chat(item.get("content"))})
+                    messages.append({
+                        "role": role,
+                        "content": _responses_content_to_chat(
+                            item.get("content"), allow_cache_breakpoint=allow_cache_breakpoint
+                        ),
+                    })
             elif t == "agent_message":
                 flush_assistant_message()
                 content = item.get("content") or []
@@ -1077,7 +1103,24 @@ def responses_to_chat(body: dict, tool_bridge=None) -> dict:
         "messages": messages,
         "stream": body.get("stream", True),
     }
-    for k in ("temperature", "top_p", "max_tokens", "seed", "stop", "presence_penalty", "frequency_penalty", "logit_bias", "user", "metadata"):
+    allowed_cache_fields = _gpt_cache_fields_for_model(body.get("model"))
+    for k in (
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "seed",
+        "stop",
+        "presence_penalty",
+        "frequency_penalty",
+        "logit_bias",
+        "user",
+        "metadata",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "prompt_cache_options",
+    ):
+        if k in _GPT_CACHE_FIELDS and k not in allowed_cache_fields:
+            continue
         if body.get(k) is not None:
             chat[k] = body[k]
     if body.get("max_output_tokens"):
@@ -1110,6 +1153,7 @@ def chat_to_responses(body: dict) -> dict:
     """Chat Completions 请求体 -> Responses 请求体"""
     items = []
     instruction_parts = []
+    allow_cache_breakpoint = _openai_cache_capabilities(body.get("model"))[1]
     for m in body.get("messages", []):
         if not isinstance(m, dict):
             continue
@@ -1136,7 +1180,9 @@ def chat_to_responses(body: dict) -> dict:
             # 顺序是 reasoning -> message -> function_call；把正文塞在 function_call
             # 与 function_call_output 之间，严格校验的上游（pixel 的 /v1/responses）
             # 会判定 "tool calls and tool results do not match"（code 11148）。
-            content = _chat_content_to_responses(m.get("content"), assistant=True)
+            content = _chat_content_to_responses(
+                m.get("content"), assistant=True, allow_cache_breakpoint=allow_cache_breakpoint
+            )
             if content:
                 items.append({"type": "message", "role": "assistant", "content": content})
             for tc in m.get("tool_calls") or []:
@@ -1152,7 +1198,9 @@ def chat_to_responses(body: dict) -> dict:
                     "arguments": args,
                 })
             continue
-        content = _chat_content_to_responses(m.get("content"), assistant=False)
+        content = _chat_content_to_responses(
+            m.get("content"), assistant=False, allow_cache_breakpoint=allow_cache_breakpoint
+        )
         if content:
             items.append({"type": "message", "role": role, "content": content})
     resp = {
@@ -1162,7 +1210,23 @@ def chat_to_responses(body: dict) -> dict:
     }
     if instruction_parts:
         resp["instructions"] = "\n\n".join(instruction_parts)
-    for k in ("temperature", "top_p", "seed", "stop", "presence_penalty", "frequency_penalty", "logit_bias", "user", "metadata"):
+    allowed_cache_fields = _gpt_cache_fields_for_model(body.get("model"))
+    for k in (
+        "temperature",
+        "top_p",
+        "seed",
+        "stop",
+        "presence_penalty",
+        "frequency_penalty",
+        "logit_bias",
+        "user",
+        "metadata",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "prompt_cache_options",
+    ):
+        if k in _GPT_CACHE_FIELDS and k not in allowed_cache_fields:
+            continue
         if body.get(k) is not None:
             resp[k] = body[k]
     if body.get("max_completion_tokens"):
@@ -2791,9 +2855,11 @@ _SESSION_HEADER_KEYS = (
     "thread-id",
     "thread_id",
     "x-session-affinity",
+    "x-session-id",
 )
 _SESSION_BODY_KEYS = ("prompt_cache_key", "session_id", "session-id", "conversation_id")
 _SESSION_METADATA_KEYS = ("session_id", "session-id", "thread_id", "thread-id", "conversation_id")
+_SESSION_USER_ID_RE = re.compile(r"(?:^|_)session_([A-Za-z0-9_-]+)$")
 
 
 def _plain_text(value) -> str:
@@ -2869,6 +2935,28 @@ def _derived_session_id(body: dict) -> str | None:
     return f"lr-session-{digest[:32]}"
 
 
+def _session_id_from_user_id(value) -> str | None:
+    """Claude Code/Codex 风格的 metadata.user_id 里可能带着稳定会话 id。"""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if value.startswith("{"):
+        try:
+            parsed = json.loads(value)
+        except Exception:
+            return None
+        if isinstance(parsed, dict):
+            for key in _SESSION_METADATA_KEYS:
+                session_id = parsed.get(key)
+                if isinstance(session_id, str) and session_id.strip():
+                    return session_id.strip()
+        return None
+    match = _SESSION_USER_ID_RE.search(value)
+    return match.group(1) if match else None
+
+
 def _client_session_identity(request: Request, body: dict | None) -> str | None:
     """客户端自带的会话标识；一个都没给就返回 None。"""
     for key in _SESSION_HEADER_KEYS:
@@ -2888,6 +2976,9 @@ def _client_session_identity(request: Request, body: dict | None) -> str | None:
                     value = metadata.get(key)
                     if isinstance(value, str) and value.strip():
                         return value.strip()
+                value = _session_id_from_user_id(metadata.get("user_id"))
+                if value:
+                    return value
     return None
 
 
@@ -2910,7 +3001,64 @@ def _opencode_session_id(request: Request, body: dict | None) -> str | None:
     return _derived_session_id(body)
 
 
-_CACHE_KEY_REJECTED: set[str] = set()  # 供应商名 → 已明确拒收 prompt_cache_key
+_CACHE_REQUEST_FIELDS = ("prompt_cache_key", "prompt_cache_retention", "prompt_cache_options")
+_GPT_CACHE_FIELDS = ("prompt_cache_retention", "prompt_cache_options")
+_CACHE_REJECT_TTL_SECONDS = 1800.0
+_CACHE_FIELD_REJECTED: dict[tuple, tuple[set[str], float]] = {}
+_GPT_MODEL_RE = re.compile(r"^(?:chat)?gpt-(\d+)(?:[.-](\d+))?", re.IGNORECASE)
+
+
+def _openai_cache_capabilities(model) -> tuple[bool, bool]:
+    """返回 (是否 GPT 系, 是否支持 GPT-5.6+ 的显式缓存断点)。"""
+    name = str(model or "").strip().rsplit("/", 1)[-1].lower()
+    if not name.startswith(("gpt-", "chatgpt-")):
+        return False, False
+    match = _GPT_MODEL_RE.match(name)
+    if not match:
+        return True, False
+    version = (int(match.group(1)), int(match.group(2) or 0))
+    return True, version >= (5, 6)
+
+
+def _gpt_cache_fields_for_model(model) -> set[str]:
+    is_gpt, explicit_breakpoints = _openai_cache_capabilities(model)
+    allowed = {"prompt_cache_retention"} if is_gpt else set()
+    if explicit_breakpoints:
+        allowed.add("prompt_cache_options")
+    return allowed
+
+
+def _cache_target_key(supplier: dict, model) -> tuple:
+    """区分同一供应商下的模型/地址/协议/凭证，避免一次拒收影响整个供应商。"""
+    api_key = str(supplier.get("api_key") or "")
+    key_fingerprint = hashlib.sha1(api_key.encode("utf-8", "replace")).hexdigest()[:12] if api_key else ""
+    return (
+        str(supplier.get("name") or ""),
+        str(supplier.get("base_url") or "").rstrip("/"),
+        str(supplier.get("wire_api") or "responses").strip().lower(),
+        str(model or "").strip(),
+        key_fingerprint,
+    )
+
+
+def _cache_field_is_rejected(supplier: dict, field: str, model=None) -> bool:
+    key = _cache_target_key(supplier, model)
+    entry = _CACHE_FIELD_REJECTED.get(key)
+    if not entry:
+        return False
+    fields, marked_at = entry
+    if time.time() - marked_at > _CACHE_REJECT_TTL_SECONDS:
+        _CACHE_FIELD_REJECTED.pop(key, None)
+        return False
+    return field in fields
+
+
+def _mark_cache_field_rejected(supplier: dict, field: str, model=None) -> None:
+    key = _cache_target_key(supplier, model)
+    entry = _CACHE_FIELD_REJECTED.get(key)
+    fields = set(entry[0]) if entry else set()
+    fields.add(field)
+    _CACHE_FIELD_REJECTED[key] = (fields, time.time())
 
 
 def _apply_prompt_cache_key(body: dict, request: Request, supplier: dict) -> None:
@@ -2921,9 +3069,15 @@ def _apply_prompt_cache_key(body: dict, request: Request, supplier: dict) -> Non
     派生。刻意不用 ``x-client-request-id``：那是每请求一个的 id，当缓存键等于
     每轮换一个会话，缓存反而全灭。
     """
-    if not isinstance(body, dict) or body.get("prompt_cache_key"):
+    if not isinstance(body, dict):
         return
-    if str(supplier.get("name") or "") in _CACHE_KEY_REJECTED:
+    model = body.get("model")
+    for field in _CACHE_REQUEST_FIELDS:
+        if field in body and _cache_field_is_rejected(supplier, field, model):
+            body.pop(field, None)
+    if body.get("prompt_cache_key"):
+        return
+    if _cache_field_is_rejected(supplier, "prompt_cache_key", model):
         return
     key = _client_session_identity(request, body) or _derived_session_id(body)
     if key:
@@ -3088,7 +3242,13 @@ def _next_chat_compat_fallback(
         next_body["max_tokens"] = value
         return next_body, "max_completion_tokens"
 
-    for parameter in ("parallel_tool_calls", "reasoning_effort", "prompt_cache_key"):
+    for parameter in (
+        "parallel_tool_calls",
+        "reasoning_effort",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "prompt_cache_options",
+    ):
         if (
             parameter not in applied
             and parameter in body
@@ -3909,26 +4069,30 @@ async def relay(request: Request, incoming_wire: str):
                 resp = None
                 request_body = next_body
                 applied_compat_fallbacks = applied_compat_fallbacks | {fallback}
-                if fallback == "prompt_cache_key":
-                    _CACHE_KEY_REJECTED.add(str(supplier.get("name") or ""))
+                if fallback in _CACHE_REQUEST_FIELDS:
+                    _mark_cache_field_rejected(supplier, fallback, request_body.get("model"))
                 rec["retry_count"] += 1
                 continue
-        if (
-            resp.status_code == 400
-            and "prompt_cache_key" not in applied_compat_fallbacks
-            and isinstance(request_body, dict)
-            and "prompt_cache_key" in request_body
-        ):
+        if resp.status_code == 400 and isinstance(request_body, dict):
             if response_error_text is None:
                 response_error_text = (await resp.aread()).decode("utf-8", "replace")
-            if _is_unsupported_parameter_error(response_error_text, "prompt_cache_key"):
+            rejected_field = next(
+                (
+                    field for field in _CACHE_REQUEST_FIELDS
+                    if field in request_body
+                    and field not in applied_compat_fallbacks
+                    and _is_unsupported_parameter_error(response_error_text, field)
+                ),
+                None,
+            )
+            if rejected_field:
                 # Responses 上游也会拒收这个参数：去掉重发一次，别让缓存字段
                 # 把整轮会话打成 400。记住这家，后面别再给它补。
                 await resp.aclose()
                 resp = None
-                request_body = _strip_prompt_cache_key(request_body)
-                applied_compat_fallbacks = applied_compat_fallbacks | {"prompt_cache_key"}
-                _CACHE_KEY_REJECTED.add(str(supplier.get("name") or ""))
+                request_body = _without_field(request_body, rejected_field)
+                applied_compat_fallbacks = applied_compat_fallbacks | {rejected_field}
+                _mark_cache_field_rejected(supplier, rejected_field, request_body.get("model"))
                 rec["retry_count"] += 1
                 continue
         break

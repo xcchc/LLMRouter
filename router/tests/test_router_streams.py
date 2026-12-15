@@ -1,6 +1,7 @@
 import gzip
 import json
 import asyncio
+import time
 import unittest
 from unittest.mock import patch
 
@@ -916,10 +917,186 @@ class RouterRequestConversionTests(unittest.TestCase):
         self.assertEqual(client_value["prompt_cache_key"], "client-key")
 
         # 明确拒收过这个字段的供应商，别再补，省掉每轮一次的 400 重发。
-        with patch.object(router, "_CACHE_KEY_REJECTED", {"mirageai"}):
+        with patch.object(router, "_CACHE_FIELD_REJECTED", {
+            router._cache_target_key(supplier, ""): ({"prompt_cache_key"}, time.time() + 600),
+        }):
             skipped = {"messages": [{"role": "user", "content": "写个页面"}]}
             router._apply_prompt_cache_key(skipped, FakeRequest({}), supplier)
         self.assertNotIn("prompt_cache_key", skipped)
+
+    def test_prompt_cache_fields_and_breakpoints_survive_chat_to_responses(self):
+        out = router.chat_to_responses({
+            "model": "pixel/gpt-6.3-astra",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "hello",
+                        "prompt_cache_breakpoint": {"mode": "explicit"},
+                    }],
+                },
+            ],
+            "prompt_cache_key": "cache-1",
+            "prompt_cache_retention": "24h",
+            "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
+        })
+
+        self.assertEqual(out["prompt_cache_key"], "cache-1")
+        self.assertEqual(out["prompt_cache_retention"], "24h")
+        self.assertEqual(out["prompt_cache_options"], {"mode": "explicit", "ttl": "30m"})
+        self.assertEqual(
+            out["input"][0]["content"][0]["prompt_cache_breakpoint"],
+            {"mode": "explicit"},
+        )
+
+    def test_prompt_cache_fields_and_breakpoints_survive_responses_to_chat(self):
+        out = router.responses_to_chat({
+            "model": "pixel/gpt-6.3-astra",
+            "instructions": "sys",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{
+                    "type": "input_text",
+                    "text": "hello",
+                    "prompt_cache_breakpoint": {"mode": "explicit"},
+                }],
+            }],
+            "prompt_cache_key": "cache-1",
+            "prompt_cache_retention": "24h",
+            "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
+        })
+
+        self.assertEqual(out["prompt_cache_key"], "cache-1")
+        self.assertEqual(out["prompt_cache_retention"], "24h")
+        self.assertEqual(out["prompt_cache_options"], {"mode": "explicit", "ttl": "30m"})
+        self.assertEqual(
+            out["messages"][1]["content"][0]["prompt_cache_breakpoint"],
+            {"mode": "explicit"},
+        )
+
+    def test_gpt_only_cache_fields_are_not_forwarded_to_other_model_families(self):
+        out = router.chat_to_responses({
+            "model": "xkiro/z-ai/glm-5.3",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "hello",
+                    "prompt_cache_breakpoint": {"mode": "explicit"},
+                }],
+            }],
+            "prompt_cache_key": "cache-1",
+            "prompt_cache_retention": "24h",
+            "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
+        })
+
+        self.assertEqual(out["prompt_cache_key"], "cache-1")
+        self.assertNotIn("prompt_cache_retention", out)
+        self.assertNotIn("prompt_cache_options", out)
+        self.assertNotIn("prompt_cache_breakpoint", out["input"][0]["content"][0])
+
+    def test_cache_breakpoints_require_gpt_5_6_or_newer(self):
+        out = router.chat_to_responses({
+            "model": "gpt-5.4",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "hello",
+                    "prompt_cache_breakpoint": {"mode": "explicit"},
+                }],
+            }],
+            "prompt_cache_retention": "24h",
+            "prompt_cache_options": {"mode": "explicit"},
+        })
+
+        self.assertEqual(out["prompt_cache_retention"], "24h")
+        self.assertNotIn("prompt_cache_options", out)
+        self.assertNotIn("prompt_cache_breakpoint", out["input"][0]["content"][0])
+
+    def test_cache_field_rejection_is_scoped_to_the_model_target(self):
+        supplier = {
+            "name": "grouped-provider",
+            "base_url": "https://provider.example/v1",
+            "wire_api": "responses",
+        }
+        with patch.object(router, "_CACHE_FIELD_REJECTED", {}):
+            router._mark_cache_field_rejected(supplier, "prompt_cache_retention", "gpt-5.6-sol")
+
+            rejected = {
+                "model": "gpt-5.6-sol",
+                "messages": [{"role": "user", "content": "x"}],
+                "prompt_cache_key": "cache-a",
+                "prompt_cache_retention": "24h",
+            }
+            router._apply_prompt_cache_key(rejected, FakeRequest({}), supplier)
+            self.assertNotIn("prompt_cache_retention", rejected)
+
+            other_model = {
+                "model": "gpt-6.3-astra",
+                "messages": [{"role": "user", "content": "x"}],
+                "prompt_cache_key": "cache-b",
+                "prompt_cache_retention": "24h",
+            }
+            router._apply_prompt_cache_key(other_model, FakeRequest({}), supplier)
+            self.assertEqual(other_model["prompt_cache_retention"], "24h")
+
+            router._mark_cache_field_rejected(supplier, "prompt_cache_key", "gpt-5.6-sol")
+            rejected_key = {
+                "model": "gpt-5.6-sol",
+                "messages": [{"role": "user", "content": "x"}],
+            }
+            router._apply_prompt_cache_key(rejected_key, FakeRequest({}), supplier)
+            self.assertNotIn("prompt_cache_key", rejected_key)
+
+            allowed_key = {
+                "model": "gpt-6.3-astra",
+                "messages": [{"role": "user", "content": "x"}],
+            }
+            router._apply_prompt_cache_key(allowed_key, FakeRequest({}), supplier)
+            self.assertTrue(allowed_key["prompt_cache_key"].startswith("lr-session-"))
+
+    def test_unsupported_prompt_cache_retention_is_dropped_once(self):
+        body = {
+            "model": "same-model",
+            "stream": True,
+            "prompt_cache_retention": "24h",
+        }
+        error = '{"error":{"message":"Unsupported parameter: prompt_cache_retention"}}'
+
+        next_body, fallback = router._next_chat_compat_fallback(body, 400, error, ())
+
+        self.assertEqual(fallback, "prompt_cache_retention")
+        self.assertNotIn("prompt_cache_retention", next_body)
+        self.assertEqual(
+            router._next_chat_compat_fallback(next_body, 400, error, ("prompt_cache_retention",)),
+            (None, None),
+        )
+
+    def test_stable_session_signals_from_headers_and_user_id(self):
+        supplier = {"name": "mirageai"}
+        from_header = {"messages": [{"role": "user", "content": "x"}]}
+        router._apply_prompt_cache_key(
+            from_header, HeaderRequest({"x-session-id": "sess-header"}), supplier
+        )
+        self.assertEqual(from_header["prompt_cache_key"], "sess-header")
+
+        from_user_id = {
+            "messages": [{"role": "user", "content": "x"}],
+            "metadata": {"user_id": "user_abc_account_def_session_sess-user"},
+        }
+        router._apply_prompt_cache_key(from_user_id, FakeRequest({}), supplier)
+        self.assertEqual(from_user_id["prompt_cache_key"], "sess-user")
+
+        from_json_user_id = {
+            "messages": [{"role": "user", "content": "x"}],
+            "metadata": {"user_id": '{"session_id": "sess-json"}'},
+        }
+        router._apply_prompt_cache_key(from_json_user_id, FakeRequest({}), supplier)
+        self.assertEqual(from_json_user_id["prompt_cache_key"], "sess-json")
 
     def test_xkiro_identification_is_limited_to_name_or_exact_host(self):
         self.assertTrue(router._is_xkiro_supplier({"name": "xkiro"}))
